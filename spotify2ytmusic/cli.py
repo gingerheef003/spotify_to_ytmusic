@@ -37,6 +37,21 @@ def list_playlists():
         print(f"{pl['playlistId']} - {pl['title']:40} ({pl.get('count', '?')} tracks)")
 
 
+def list_playlist_owners():
+    """
+    List the owners of your Spotify playlists (from playlists.json) with how
+    many playlists each owns.  Read-only.  Use an id or display name shown here
+    with 'copy_all_playlists --owner <ID_OR_NAME>' to copy only those playlists.
+    """
+    rows = backend.summarize_playlist_owners()
+    print(f"{'PLAYLISTS':>9}  {'OWNER ID':40}  DISPLAY NAME")
+    for row in rows:
+        print(f"{row['playlists']:>9}  {row['id']:40}  {row['display_name']}")
+    print()
+    print("To copy only playlists owned by someone, pass their id or display name:")
+    print('  python -m spotify2ytmusic copy_all_playlists --owner "<OWNER ID OR NAME>"')
+
+
 def create_playlist():
     """
     Create a YTMusic playlist
@@ -347,6 +362,15 @@ def copy_all_playlists():
             action="store_true",
             help="Reprocess playlists even if a prior run marked them completed.",
         )
+        parser.add_argument(
+            "--owner",
+            action="append",
+            default=None,
+            metavar="ID_OR_NAME",
+            help="Only copy playlists owned by this Spotify user id or display "
+            "name (repeatable). Omit to copy every playlist. Run "
+            "'list_playlist_owners' to see the choices.",
+        )
 
         return parser.parse_args()
 
@@ -363,6 +387,7 @@ def copy_all_playlists():
         privacy_status=args.privacy,
         progress=progress,
         skip_completed=not args.no_skip_completed,
+        owners=args.owner,
     )
 
 

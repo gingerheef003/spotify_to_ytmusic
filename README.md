@@ -214,6 +214,20 @@ playlist name on YTMusic. To copy all playlists, run:
 
 **NOTE**: This does not copy the Liked playlist (see above to do that).
 
+To copy only some of your playlists, filter them by the Spotify user who owns them. This
+lets you copy the playlists you created and leave out the ones made by Spotify or by other
+people. First see who owns what in your `playlists.json`:
+
+`s2yt_list_playlist_owners`
+
+Then give `s2yt_copy_all_playlists` the owner's id or display name (not case sensitive).
+You can repeat `--owner` to include several owners:
+
+`s2yt_copy_all_playlists --owner "<OWNER ID OR NAME>"`
+
+Playlists outside the filter are not touched on YTMusic. A playlist that has no owner
+information in `playlists.json` never matches an `--owner`.
+
 In the list output above, find the "playlist id" (the first column) of the Spotify playlist,
 and of the YTMusic playlist, and then run:
 

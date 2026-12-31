@@ -688,6 +688,47 @@ def copy_playlist(
     return stats
 
 
+def playlist_owner(src_pl: Dict) -> tuple:
+    """Return ``(owner_id, owner_display_name)`` for a Spotify playlist dict."""
+    owner = src_pl.get("owner")
+    if isinstance(owner, dict):
+        return (owner.get("id") or "", owner.get("display_name") or "")
+    if isinstance(owner, str):
+        return (owner, "")
+    return ("", "")
+
+
+def summarize_playlist_owners() -> List[Dict]:
+    """List playlist owners found in playlists.json, with playlist counts.
+
+    Read-only helper so you can decide which owners to migrate.
+    """
+    spotify_pls = load_playlists_json()
+    counts: Dict[tuple, int] = {}
+    for src_pl in spotify_pls["playlists"]:
+        if str(src_pl.get("name")) == "Liked Songs":
+            continue
+        key = playlist_owner(src_pl)
+        counts[key] = counts.get(key, 0) + 1
+    return [
+        {"id": oid, "display_name": name, "playlists": n}
+        for (oid, name), n in sorted(counts.items(), key=lambda kv: -kv[1])
+    ]
+
+
+def _owner_matches(src_pl: Dict, owners: Optional[List[str]]) -> bool:
+    """True if the playlist should be included given the owner filter.
+
+    ``owners`` entries are matched case-insensitively against the owner's
+    Spotify id *or* display name.  ``None``/empty means "no filter" (include all).
+    """
+    if not owners:
+        return True
+    oid, oname = playlist_owner(src_pl)
+    wanted = {w.strip().lower() for w in owners if w and w.strip()}
+    return oid.lower() in wanted or oname.lower() in wanted
+
+
 def copy_all_playlists(
     track_sleep: float = 0.1,
     dry_run: bool = False,
@@ -698,15 +739,31 @@ def copy_all_playlists(
     *,
     progress: Optional[ProgressStore] = None,
     skip_completed: bool = True,
+    owners: Optional[List[str]] = None,
 ):
     """
-    Copy all Spotify playlists (except Liked Songs) to YTMusic playlists
+    Copy all Spotify playlists (except Liked Songs) to YTMusic playlists.
+
+    If ``owners`` is given, only playlists owned by one of those Spotify user
+    ids or display names are copied (case-insensitive).  This lets you migrate
+    only the playlists you created and skip ones made by Spotify or other users.
     """
     spotify_pls = load_playlists_json()
     yt = get_ytmusic()
 
+    if owners:
+        print(f"Owner filter active: only copying playlists owned by {owners}")
+
     for src_pl in spotify_pls["playlists"]:
         if str(src_pl.get("name")) == "Liked Songs":
+            continue
+
+        if not _owner_matches(src_pl, owners):
+            oid, oname = playlist_owner(src_pl)
+            print(
+                f"Skipping '{src_pl.get('name')}' (owner: {oname or oid or 'unknown'}) "
+                f"- not in owner filter"
+            )
             continue
 
         pl_name = src_pl["name"]
