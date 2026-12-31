@@ -5,6 +5,7 @@ from argparse import ArgumentParser
 import pprint
 
 from . import backend
+from . import progress as progress_mod
 
 
 def list_liked_albums():
@@ -259,10 +260,24 @@ def copy_playlist():
             default="PRIVATE",
             help="The privacy seting of created playlists (PRIVATE, PUBLIC, UNLISTED, default PRIVATE)",
         )
+        parser.add_argument(
+            "--progress-file",
+            default=progress_mod.DEFAULT_PROGRESS_FILE,
+            help="Path to the resumable progress file (JSONL). "
+            f"Default: {progress_mod.DEFAULT_PROGRESS_FILE}",
+        )
+        parser.add_argument(
+            "--no-progress",
+            action="store_true",
+            help="Disable progress tracking/resume (restores the old stateless behaviour).",
+        )
 
         return parser.parse_args()
 
     args = parse_arguments()
+    progress = (
+        None if args.no_progress else progress_mod.ProgressStore(args.progress_file)
+    )
     backend.copy_playlist(
         spotify_playlist_id=args.spotify_playlist_id,
         ytmusic_playlist_id=args.ytmusic_playlist_id,
@@ -272,6 +287,7 @@ def copy_playlist():
         yt_search_algo=args.algo,
         reverse_playlist=not args.no_reverse_playlist,
         privacy_status=args.privacy,
+        progress=progress,
     )
 
 
@@ -315,10 +331,29 @@ def copy_all_playlists():
             default="PRIVATE",
             help="The privacy seting of created playlists (PRIVATE, PUBLIC, UNLISTED, default PRIVATE)",
         )
+        parser.add_argument(
+            "--progress-file",
+            default=progress_mod.DEFAULT_PROGRESS_FILE,
+            help="Path to the resumable progress file (JSONL). "
+            f"Default: {progress_mod.DEFAULT_PROGRESS_FILE}",
+        )
+        parser.add_argument(
+            "--no-progress",
+            action="store_true",
+            help="Disable progress tracking/resume (restores the old stateless behaviour).",
+        )
+        parser.add_argument(
+            "--no-skip-completed",
+            action="store_true",
+            help="Reprocess playlists even if a prior run marked them completed.",
+        )
 
         return parser.parse_args()
 
     args = parse_arguments()
+    progress = (
+        None if args.no_progress else progress_mod.ProgressStore(args.progress_file)
+    )
     backend.copy_all_playlists(
         track_sleep=args.track_sleep,
         dry_run=args.dry_run,
@@ -326,6 +361,8 @@ def copy_all_playlists():
         yt_search_algo=args.algo,
         reverse_playlist=not args.no_reverse_playlist,
         privacy_status=args.privacy,
+        progress=progress,
+        skip_completed=not args.no_skip_completed,
     )
 
 

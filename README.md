@@ -235,6 +235,30 @@ For example:
 Re-running "copy_playlist" or "load_liked" in the event that it fails should be safe, it
 will not duplicate entries on the playlist.
 
+#### Resuming an interrupted copy
+
+`s2yt_copy_playlist` and `s2yt_copy_all_playlists` keep a record of what they have
+copied in `s2yt_progress.jsonl`, in the directory you run them from. If a run is
+interrupted (Ctrl-C, a network error, a laptop that went to sleep), run the same command
+again and it carries on where it stopped: tracks that were already copied are skipped,
+songs that were already matched are not searched for again, and playlists that finished
+are skipped. With `s2yt_copy_all_playlists`, if one playlist can't be reached it is marked
+as failed, the rest are still copied, and the failed one is tried again on the next run.
+
+The file holds only Spotify and YouTube Music ids and track titles, never your login
+details.
+
+- `--progress-file PATH` uses a different progress file.
+- `--no-progress` does not read or write one.
+- `--no-skip-completed` (`s2yt_copy_all_playlists` only) checks every playlist again,
+  even ones that finished.
+
+To start over, delete `s2yt_progress.jsonl`. Progress is recorded per YouTube Music
+playlist, so a playlist that you delete on YouTube Music is filled again on the next run.
+
+This applies to the command line copy commands only. The GUI, `s2yt_load_liked` and
+`s2yt_load_liked_albums` do not use the progress file.
+
 ### Searching for YTMusic Tracks
 
 This is mostly for debugging, but there is a command to search for tracks in YTMusic:

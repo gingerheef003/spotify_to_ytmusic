@@ -11,8 +11,45 @@ from typing import Optional, Union, Iterator, Dict, List
 from collections import namedtuple
 from dataclasses import dataclass, field
 
+try:
+    from .progress import (
+        ProgressStore,
+        STATUS_CREATED,
+        STATUS_IN_PROGRESS,
+        STATUS_COMPLETED,
+        STATUS_COMPLETED_WITH_ERRORS,
+        STATUS_FAILED,
+        OUTCOME_ADDED,
+        OUTCOME_DUPLICATE,
+        OUTCOME_LIKED,
+        OUTCOME_ERROR,
+    )
+except ImportError:  # pragma: no cover - allows running as a loose script
+    from progress import (  # type: ignore
+        ProgressStore,
+        STATUS_CREATED,
+        STATUS_IN_PROGRESS,
+        STATUS_COMPLETED,
+        STATUS_COMPLETED_WITH_ERRORS,
+        STATUS_FAILED,
+        OUTCOME_ADDED,
+        OUTCOME_DUPLICATE,
+        OUTCOME_LIKED,
+        OUTCOME_ERROR,
+    )
 
-SongInfo = namedtuple("SongInfo", ["title", "artist", "album"])
+
+# `spotify_track_id` and `duration_s` are optional so existing 3-argument
+# construction (e.g. liked albums) keeps working unchanged.
+SongInfo = namedtuple(
+    "SongInfo",
+    ["title", "artist", "album", "spotify_track_id", "duration_s"],
+    defaults=(None, None),
+)
+
+
+class PlaylistNotFoundError(Exception):
+    """Raised when a destination YTMusic playlist can't be retrieved after retries."""
 
 
 def get_ytmusic() -> YTMusic:
@@ -170,8 +207,17 @@ def iter_spotify_playlist(
             print(f"ERROR: Spotify track seems to be malformed.  Track: {src_track!r}")
             raise e
         src_track_name = src_track["track"]["name"]
+        src_track_id = src_track["track"].get("id")
+        duration_ms = src_track["track"].get("duration_ms")
+        src_duration_s = round(duration_ms / 1000) if duration_ms else None
 
-        yield SongInfo(src_track_name, src_track_artist, src_album_name)
+        yield SongInfo(
+            src_track_name,
+            src_track_artist,
+            src_album_name,
+            src_track_id,
+            src_duration_s,
+        )
 
 
 def get_playlist_id_by_name(yt: YTMusic, title: str) -> Optional[str]:
@@ -353,80 +399,194 @@ def copier(
     yt_search_algo: int = 0,
     *,
     yt: Optional[YTMusic] = None,
+    progress: Optional[ProgressStore] = None,
+    spotify_playlist_id: Optional[str] = None,
 ):
     """
-    @@@
+    Copy the given Spotify tracks into a YouTube Music playlist (or Likes).
+
+    When a `progress` store is supplied the copy becomes resumable and safe:
+    tracks already copied to this destination in a previous run are skipped,
+    previously matched YouTube video IDs are reused instead of searched again,
+    duplicates are detected across runs, and every outcome is persisted.
+
+    Raises PlaylistNotFoundError if the destination playlist can't be retrieved.
     """
     if yt is None:
         yt = get_ytmusic()
 
     if dst_pl_id is not None:
-        try:
-            yt_pl = yt.get_playlist(playlistId=dst_pl_id)
-        except Exception as e:
-            print(f"ERROR: Unable to find YTMusic playlist {dst_pl_id}: {e}")
-            print(
-                "       Make sure the YTMusic playlist ID is correct, it should be something like "
-            )
-            print("      'PL_DhcdsaJ7echjfdsaJFhdsWUd73HJFca'")
-            sys.exit(1)
+        # A newly created playlist is sometimes not retrievable right away, so
+        # retry with exponential backoff before giving up.
+        exception_sleep = 5
+        yt_pl = None
+        for attempt in range(5):
+            try:
+                yt_pl = yt.get_playlist(playlistId=dst_pl_id)
+                break
+            except Exception as e:
+                if attempt == 4:
+                    raise PlaylistNotFoundError(
+                        f"Unable to find YTMusic playlist {dst_pl_id}: {e}"
+                    )
+
+                print(
+                    f"Unable to retrieve playlist {dst_pl_id}: {e}"
+                    f"\nRetrying in {exception_sleep} seconds..."
+                )
+                time.sleep(exception_sleep)
+                exception_sleep *= 2
+
         print(f"== Youtube Playlist: {yt_pl['title']}")
 
-    tracks_added_set = set()
+    # Seed the duplicate set from (a) anything a prior run recorded for this
+    # destination and (b) the tracks the destination playlist already contains
+    # on YouTube Music, so duplicate prevention survives restarts.
+    tracks_added_set = (
+        set(progress.added_video_ids(dst_pl_id)) if progress is not None else set()
+    )
+    if dst_pl_id is not None:
+        for existing in yt_pl.get("tracks") or []:
+            if isinstance(existing, dict) and existing.get("videoId"):
+                tracks_added_set.add(existing["videoId"])
+    added_count = 0
     duplicate_count = 0
     error_count = 0
+    skipped_count = 0
 
     for src_track in src_tracks:
         print(f"Spotify:   {src_track.title} - {src_track.artist} - {src_track.album}")
 
-        try:
-            dst_track = lookup_song(
-                yt, src_track.title, src_track.artist, src_track.album, yt_search_algo
-            )
-        except Exception as e:
-            print(f"ERROR: Unable to look up song on YTMusic: {e}")
-            error_count += 1
+        # Resume: skip tracks already copied to this playlist previously.
+        if progress is not None and progress.is_track_done(
+            spotify_playlist_id, src_track.spotify_track_id, dst_pl_id
+        ):
+            print("  (SKIP, already copied in a previous run)")
+            skipped_count += 1
             continue
 
-        yt_artist_name = "<Unknown>"
-        if "artists" in dst_track and len(dst_track["artists"]) > 0:
-            yt_artist_name = dst_track["artists"][0]["name"]
-        print(
-            f"  Youtube: {dst_track['title']} - {yt_artist_name} - {dst_track['album'] if 'album' in dst_track else '<Unknown>'}"
+        # Reuse a previously matched videoId instead of searching again.
+        dst_track = None
+        cached_video_id = (
+            progress.get_cached_video_id(src_track.spotify_track_id)
+            if progress is not None
+            else None
         )
+        if cached_video_id is not None:
+            dst_track = {"videoId": cached_video_id, "title": src_track.title}
+            print(f"  Youtube: (reusing cached match) videoId={cached_video_id}")
+        else:
+            try:
+                dst_track = lookup_song(
+                    yt,
+                    src_track.title,
+                    src_track.artist,
+                    src_track.album,
+                    yt_search_algo,
+                )
+            except Exception as e:
+                print(f"ERROR: Unable to look up song on YTMusic: {e}")
+                error_count += 1
+                if progress is not None and not dry_run:
+                    progress.record_track(
+                        outcome=OUTCOME_ERROR,
+                        spotify_track_id=src_track.spotify_track_id,
+                        spotify_playlist_id=spotify_playlist_id,
+                        ytmusic_playlist_id=dst_pl_id,
+                        ytmusic_video_id=None,
+                        title=src_track.title,
+                        artist=src_track.artist,
+                        error=str(e),
+                    )
+                continue
 
-        if dst_track["videoId"] in tracks_added_set:
+            yt_artist_name = "<Unknown>"
+            if "artists" in dst_track and len(dst_track["artists"]) > 0:
+                yt_artist_name = dst_track["artists"][0]["name"]
+            print(
+                f"  Youtube: {dst_track['title']} - {yt_artist_name} - {dst_track['album'] if 'album' in dst_track else '<Unknown>'}"
+            )
+
+        video_id = dst_track["videoId"]
+        is_duplicate = video_id in tracks_added_set
+        if is_duplicate:
             print("(DUPLICATE, this track has already been added)")
             duplicate_count += 1
-        tracks_added_set.add(dst_track["videoId"])
+        tracks_added_set.add(video_id)
 
-        if not dry_run:
+        add_failed = False
+        if not dry_run and not is_duplicate:
             exception_sleep = 5
+            add_failed = True
             for _ in range(10):
                 try:
                     if dst_pl_id is not None:
                         yt.add_playlist_items(
                             playlistId=dst_pl_id,
-                            videoIds=[dst_track["videoId"]],
+                            videoIds=[video_id],
                             duplicates=False,
                         )
                     else:
-                        yt.rate_song(dst_track["videoId"], "LIKE")
+                        yt.rate_song(video_id, "LIKE")
+                    add_failed = False
                     break
                 except Exception as e:
                     print(
-                        f"ERROR: (Retrying add_playlist_items: {dst_pl_id} {dst_track['videoId']}) {e} in {exception_sleep} seconds"
+                        f"ERROR: (Retrying add_playlist_items: {dst_pl_id} {video_id}) {e} in {exception_sleep} seconds"
                     )
                     time.sleep(exception_sleep)
                     exception_sleep *= 2
+
+        if dry_run:
+            if not is_duplicate:
+                added_count += 1
+        elif add_failed:
+            error_count += 1
+            if progress is not None:
+                progress.record_track(
+                    outcome=OUTCOME_ERROR,
+                    spotify_track_id=src_track.spotify_track_id,
+                    spotify_playlist_id=spotify_playlist_id,
+                    ytmusic_playlist_id=dst_pl_id,
+                    ytmusic_video_id=video_id,
+                    title=src_track.title,
+                    artist=src_track.artist,
+                    error="add_playlist_items failed after retries",
+                )
+        else:
+            if is_duplicate:
+                outcome = OUTCOME_DUPLICATE
+            elif dst_pl_id is None:
+                outcome = OUTCOME_LIKED
+                added_count += 1
+            else:
+                outcome = OUTCOME_ADDED
+                added_count += 1
+            if progress is not None:
+                progress.record_track(
+                    outcome=outcome,
+                    spotify_track_id=src_track.spotify_track_id,
+                    spotify_playlist_id=spotify_playlist_id,
+                    ytmusic_playlist_id=dst_pl_id,
+                    ytmusic_video_id=video_id,
+                    title=src_track.title,
+                    artist=src_track.artist,
+                )
 
         if track_sleep:
             time.sleep(track_sleep)
 
     print()
     print(
-        f"Added {len(tracks_added_set)} tracks, encountered {duplicate_count} duplicates, {error_count} errors"
+        f"Added {added_count} tracks, encountered {duplicate_count} duplicates, "
+        f"{error_count} errors, skipped {skipped_count} already-copied"
     )
+    return {
+        "added": added_count,
+        "duplicates": duplicate_count,
+        "errors": error_count,
+        "skipped": skipped_count,
+    }
 
 
 def copy_playlist(
@@ -438,6 +598,8 @@ def copy_playlist(
     yt_search_algo: int = 0,
     reverse_playlist: bool = True,
     privacy_status: str = "PRIVATE",
+    *,
+    progress: Optional[ProgressStore] = None,
 ):
     """
     Copy a Spotify playlist to a YTMusic playlist
@@ -477,19 +639,53 @@ def copy_playlist(
                 print(f"ERROR: Failed to create playlist: {ytmusic_playlist_id}")
                 sys.exit(1)
             print(f"NOTE: Created playlist '{pl_name}' with ID: {ytmusic_playlist_id}")
+            if progress is not None:
+                progress.record_playlist_status(
+                    status=STATUS_CREATED,
+                    spotify_playlist_id=spotify_playlist_id,
+                    ytmusic_playlist_id=ytmusic_playlist_id,
+                    name=pl_name,
+                )
 
-    copier(
-        iter_spotify_playlist(
-            spotify_playlist_id,
-            spotify_encoding=spotify_playlists_encoding,
-            reverse_playlist=reverse_playlist,
-        ),
-        ytmusic_playlist_id,
-        dry_run,
-        track_sleep,
-        yt_search_algo,
-        yt=yt,
-    )
+    if progress is not None and not dry_run:
+        progress.record_playlist_status(
+            status=STATUS_IN_PROGRESS,
+            spotify_playlist_id=spotify_playlist_id,
+            ytmusic_playlist_id=ytmusic_playlist_id,
+            name=pl_name,
+        )
+
+    try:
+        stats = copier(
+            iter_spotify_playlist(
+                spotify_playlist_id,
+                spotify_encoding=spotify_playlists_encoding,
+                reverse_playlist=reverse_playlist,
+            ),
+            ytmusic_playlist_id,
+            dry_run,
+            track_sleep,
+            yt_search_algo,
+            yt=yt,
+            progress=progress,
+            spotify_playlist_id=spotify_playlist_id,
+        )
+    except PlaylistNotFoundError as e:
+        print(f"ERROR: {e}")
+        print("       Make sure the YTMusic playlist ID is correct.")
+        sys.exit(1)
+
+    if progress is not None and not dry_run:
+        final_status = (
+            STATUS_COMPLETED_WITH_ERRORS if stats["errors"] else STATUS_COMPLETED
+        )
+        progress.record_playlist_status(
+            status=final_status,
+            spotify_playlist_id=spotify_playlist_id,
+            ytmusic_playlist_id=ytmusic_playlist_id,
+            name=pl_name,
+        )
+    return stats
 
 
 def copy_all_playlists(
@@ -499,6 +695,9 @@ def copy_all_playlists(
     yt_search_algo: int = 0,
     reverse_playlist: bool = True,
     privacy_status: str = "PRIVATE",
+    *,
+    progress: Optional[ProgressStore] = None,
+    skip_completed: bool = True,
 ):
     """
     Copy all Spotify playlists (except Liked Songs) to YTMusic playlists
@@ -514,8 +713,24 @@ def copy_all_playlists(
         if pl_name == "":
             pl_name = f"Unnamed Spotify Playlist {src_pl['id']}"
 
+        src_pl_id = src_pl["id"]
+
         dst_pl_id = get_playlist_id_by_name(yt, pl_name)
         print(f"Looking up playlist '{pl_name}': id={dst_pl_id}")
+
+        # Resume: don't reprocess playlists already finished in a prior run, but
+        # only if the YouTube Music playlist is still the one that was filled.
+        # If it was deleted and re-created (a new id), it is filled again.
+        if (
+            progress is not None
+            and skip_completed
+            and dst_pl_id is not None
+            and progress.playlist_status(src_pl_id) == STATUS_COMPLETED
+            and progress.playlist_destination(src_pl_id) == dst_pl_id
+        ):
+            print(f"Skipping already-completed playlist '{pl_name}'")
+            continue
+
         if dst_pl_id is None:
             if dry_run:
                 # A dry run must not modify anything on YouTube Music.
@@ -535,18 +750,63 @@ def copy_all_playlists(
                     print(f"ERROR: Failed to create playlist: {dst_pl_id}")
                     sys.exit(1)
                 print(f"NOTE: Created playlist '{pl_name}' with ID: {dst_pl_id}")
+                if progress is not None:
+                    progress.record_playlist_status(
+                        status=STATUS_CREATED,
+                        spotify_playlist_id=src_pl_id,
+                        ytmusic_playlist_id=dst_pl_id,
+                        name=pl_name,
+                    )
 
-        copier(
-            iter_spotify_playlist(
-                src_pl["id"],
-                spotify_encoding=spotify_playlists_encoding,
-                reverse_playlist=reverse_playlist,
-            ),
-            dst_pl_id,
-            dry_run,
-            track_sleep,
-            yt_search_algo,
-        )
+        if progress is not None and not dry_run:
+            progress.record_playlist_status(
+                status=STATUS_IN_PROGRESS,
+                spotify_playlist_id=src_pl_id,
+                ytmusic_playlist_id=dst_pl_id,
+                name=pl_name,
+            )
+
+        try:
+            stats = copier(
+                iter_spotify_playlist(
+                    src_pl_id,
+                    spotify_encoding=spotify_playlists_encoding,
+                    reverse_playlist=reverse_playlist,
+                ),
+                dst_pl_id,
+                dry_run,
+                track_sleep,
+                yt_search_algo,
+                yt=yt,
+                progress=progress,
+                spotify_playlist_id=src_pl_id,
+            )
+        except PlaylistNotFoundError as e:
+            # One unreachable playlist must not abort the whole migration.
+            print(f"ERROR: {e}")
+            print(
+                f"Skipping playlist '{pl_name}' for now; it will be retried on the "
+                f"next run.\n"
+            )
+            if progress is not None and not dry_run:
+                progress.record_playlist_status(
+                    status=STATUS_FAILED,
+                    spotify_playlist_id=src_pl_id,
+                    ytmusic_playlist_id=dst_pl_id,
+                    name=pl_name,
+                )
+            continue
+
+        if progress is not None and not dry_run:
+            final_status = (
+                STATUS_COMPLETED_WITH_ERRORS if stats["errors"] else STATUS_COMPLETED
+            )
+            progress.record_playlist_status(
+                status=final_status,
+                spotify_playlist_id=src_pl_id,
+                ytmusic_playlist_id=dst_pl_id,
+                name=pl_name,
+            )
         print("\nPlaylist done!\n")
 
     print("All done!")
