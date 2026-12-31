@@ -5,6 +5,7 @@ import sys
 import os
 import time
 import re
+import logging
 
 from ytmusicapi import YTMusic
 from typing import Optional, Union, Iterator, Dict, List
@@ -52,6 +53,58 @@ class PlaylistNotFoundError(Exception):
     """Raised when a destination YTMusic playlist can't be retrieved after retries."""
 
 
+class _ConsoleFormatter(logging.Formatter):
+    """Format like the old ``print()`` output: bare messages, with ``ERROR:`` /
+    ``WARNING:`` prefixes only for those levels."""
+
+    def format(self, record):
+        message = record.getMessage()
+        if record.levelno >= logging.WARNING:
+            return f"{record.levelname}: {message}"
+        return message
+
+
+class _StdoutHandler(logging.Handler):
+    """Print log records through the *current* ``sys.stdout``.
+
+    This is the default, so library callers and the GUI (which swaps
+    ``sys.stdout.write`` to show output in its window) see the same per-track
+    output as before.  The CLI replaces it with a file handler for compact mode.
+    """
+
+    def emit(self, record):
+        try:
+            print(self.format(record))
+        except Exception:
+            self.handleError(record)
+
+
+# Detailed per-track activity is logged here.
+logger = logging.getLogger("spotify2ytmusic")
+logger.setLevel(logging.INFO)
+logger.propagate = False
+if not logger.handlers:
+    _default_handler = _StdoutHandler()
+    _default_handler.setFormatter(_ConsoleFormatter())
+    logger.addHandler(_default_handler)
+
+
+class _NullReporter:
+    """No-op progress reporter used when none is supplied (library/GUI/tests)."""
+
+    def playlist_start(self, *a, **k):
+        pass
+
+    def track(self, *a, **k):
+        pass
+
+    def playlist_finish(self, *a, **k):
+        pass
+
+    def note(self, *a, **k):
+        pass
+
+
 def get_ytmusic() -> YTMusic:
     """
     @@@
@@ -93,8 +146,11 @@ def _ytmusic_create_playlist(
                 )
                 return id
             except Exception as e:
-                print(
-                    f"ERROR: (Retrying create_playlist: {title}) {e} in {exception_sleep} seconds"
+                logger.error(
+                    "(Retrying create_playlist: %s) %s in %s seconds",
+                    title,
+                    e,
+                    exception_sleep,
                 )
                 time.sleep(exception_sleep)
                 exception_sleep *= 2
@@ -117,6 +173,24 @@ def _ytmusic_create_playlist(
 def load_playlists_json(filename: str = "playlists.json", encoding: str = "utf-8"):
     """Load the `playlists.json` Spotify playlist file"""
     return json.load(open(filename, "r", encoding=encoding))
+
+
+def _count_playlist_tracks(
+    spotify_playlist_id: Optional[str],
+    spotify_playlist_file: str = "playlists.json",
+    encoding: str = "utf-8",
+) -> Optional[int]:
+    """Return how many tracks a Spotify playlist has, for progress display."""
+    try:
+        pls = load_playlists_json(spotify_playlist_file, encoding)
+    except Exception:
+        return None
+    for pl in pls.get("playlists", []):
+        if spotify_playlist_id is None and str(pl.get("name")) == "Liked Songs":
+            return len(pl.get("tracks", []))
+        if spotify_playlist_id is not None and str(pl.get("id")) == spotify_playlist_id:
+            return len(pl.get("tracks", []))
+    return None
 
 
 def create_playlist(pl_name: str, privacy_status: str = "PRIVATE") -> None:
@@ -187,7 +261,7 @@ def iter_spotify_playlist(
     src_pl = find_spotify_playlist(spotify_pls, src_pl_id)
     src_pl_name = src_pl["name"]
 
-    print(f"== Spotify Playlist: {src_pl_name}")
+    logger.info("== Spotify Playlist: %s", src_pl_name)
 
     pl_tracks = src_pl["tracks"]
     if reverse_playlist:
@@ -195,8 +269,8 @@ def iter_spotify_playlist(
 
     for src_track in pl_tracks:
         if src_track["track"] is None:
-            print(
-                f"WARNING: Spotify track seems to be malformed, Skipping.  Track: {src_track!r}"
+            logger.warning(
+                "Spotify track seems to be malformed, Skipping.  Track: %r", src_track
             )
             continue
 
@@ -204,7 +278,7 @@ def iter_spotify_playlist(
             src_album_name = src_track["track"]["album"]["name"]
             src_track_artist = src_track["track"]["artists"][0]["name"]
         except TypeError as e:
-            print(f"ERROR: Spotify track seems to be malformed.  Track: {src_track!r}")
+            logger.error("Spotify track seems to be malformed.  Track: %r", src_track)
             raise e
         src_track_name = src_track["track"]["name"]
         src_track_id = src_track["track"].get("id")
@@ -310,7 +384,7 @@ def lookup_song(
                     return track
             # print(f"{track['videoId']} - {track['title']} - {track['artists'][0]['name']}")
         except Exception as e:
-            print(f"Unable to lookup album ({e}), continuing...")
+            logger.info("Unable to lookup album (%s), continuing...", e)
 
     query = f"{track_name} by {artist_name}"
     if details:
@@ -366,7 +440,7 @@ def lookup_song(
                     track_name not in first_song_title
                     or songs[0]["artists"][0]["name"] != artist_name
                 ):  # If the first song is not the one we are looking for
-                    print("Not found in songs, searching videos")
+                    logger.info("Not found in songs, searching videos")
                     new_songs = yt.search(
                         query=f"{track_name} by {artist_name}", filter="videos"
                     )  # Search videos
@@ -380,7 +454,7 @@ def lookup_song(
                             track_name in new_song_title
                             and artist_name in new_song_title
                         ) or (track_name in new_song_title):
-                            print("Found a video")
+                            logger.info("Found a video")
                             return new_song
                     else:
                         # Basically we only get here if the song isn't present anywhere on YouTube
@@ -401,6 +475,8 @@ def copier(
     yt: Optional[YTMusic] = None,
     progress: Optional[ProgressStore] = None,
     spotify_playlist_id: Optional[str] = None,
+    reporter: Optional[object] = None,
+    track_total: Optional[int] = None,
 ):
     """
     Copy the given Spotify tracks into a YouTube Music playlist (or Likes).
@@ -410,8 +486,13 @@ def copier(
     previously matched YouTube video IDs are reused instead of searched again,
     duplicates are detected across runs, and every outcome is persisted.
 
+    Per-track detail goes to the module logger.  `reporter` (optional) receives
+    compact progress updates so the CLI can show one in-place line per playlist.
+
     Raises PlaylistNotFoundError if the destination playlist can't be retrieved.
     """
+    if reporter is None:
+        reporter = _NullReporter()
     if yt is None:
         yt = get_ytmusic()
 
@@ -430,14 +511,16 @@ def copier(
                         f"Unable to find YTMusic playlist {dst_pl_id}: {e}"
                     )
 
-                print(
-                    f"Unable to retrieve playlist {dst_pl_id}: {e}"
-                    f"\nRetrying in {exception_sleep} seconds..."
+                logger.info(
+                    "Unable to retrieve playlist %s: %s\nRetrying in %s seconds...",
+                    dst_pl_id,
+                    e,
+                    exception_sleep,
                 )
                 time.sleep(exception_sleep)
                 exception_sleep *= 2
 
-        print(f"== Youtube Playlist: {yt_pl['title']}")
+        logger.info("== Youtube Playlist: %s", yt_pl["title"])
 
     # Seed the duplicate set from (a) anything a prior run recorded for this
     # destination and (b) the tracks the destination playlist already contains
@@ -453,16 +536,32 @@ def copier(
     duplicate_count = 0
     error_count = 0
     skipped_count = 0
+    processed = 0
+
+    def _counters():
+        return {
+            "added": added_count,
+            "skipped": skipped_count,
+            "duplicates": duplicate_count,
+            "errors": error_count,
+        }
 
     for src_track in src_tracks:
-        print(f"Spotify:   {src_track.title} - {src_track.artist} - {src_track.album}")
+        processed += 1
+        logger.info(
+            "Spotify:   %s - %s - %s",
+            src_track.title,
+            src_track.artist,
+            src_track.album,
+        )
 
         # Resume: skip tracks already copied to this playlist previously.
         if progress is not None and progress.is_track_done(
             spotify_playlist_id, src_track.spotify_track_id, dst_pl_id
         ):
-            print("  (SKIP, already copied in a previous run)")
+            logger.info("  (SKIP, already copied in a previous run)")
             skipped_count += 1
+            reporter.track(processed, _counters())
             continue
 
         # Reuse a previously matched videoId instead of searching again.
@@ -474,7 +573,9 @@ def copier(
         )
         if cached_video_id is not None:
             dst_track = {"videoId": cached_video_id, "title": src_track.title}
-            print(f"  Youtube: (reusing cached match) videoId={cached_video_id}")
+            logger.info(
+                "  Youtube: (reusing cached match) videoId=%s", cached_video_id
+            )
         else:
             try:
                 dst_track = lookup_song(
@@ -485,7 +586,7 @@ def copier(
                     yt_search_algo,
                 )
             except Exception as e:
-                print(f"ERROR: Unable to look up song on YTMusic: {e}")
+                logger.error("Unable to look up song on YTMusic: %s", e)
                 error_count += 1
                 if progress is not None and not dry_run:
                     progress.record_track(
@@ -498,19 +599,23 @@ def copier(
                         artist=src_track.artist,
                         error=str(e),
                     )
+                reporter.track(processed, _counters())
                 continue
 
             yt_artist_name = "<Unknown>"
             if "artists" in dst_track and len(dst_track["artists"]) > 0:
                 yt_artist_name = dst_track["artists"][0]["name"]
-            print(
-                f"  Youtube: {dst_track['title']} - {yt_artist_name} - {dst_track['album'] if 'album' in dst_track else '<Unknown>'}"
+            logger.info(
+                "  Youtube: %s - %s - %s",
+                dst_track["title"],
+                yt_artist_name,
+                dst_track["album"] if "album" in dst_track else "<Unknown>",
             )
 
         video_id = dst_track["videoId"]
         is_duplicate = video_id in tracks_added_set
         if is_duplicate:
-            print("(DUPLICATE, this track has already been added)")
+            logger.info("(DUPLICATE, this track has already been added)")
             duplicate_count += 1
         tracks_added_set.add(video_id)
 
@@ -531,8 +636,12 @@ def copier(
                     add_failed = False
                     break
                 except Exception as e:
-                    print(
-                        f"ERROR: (Retrying add_playlist_items: {dst_pl_id} {video_id}) {e} in {exception_sleep} seconds"
+                    logger.error(
+                        "(Retrying add_playlist_items: %s %s) %s in %s seconds",
+                        dst_pl_id,
+                        video_id,
+                        e,
+                        exception_sleep,
                     )
                     time.sleep(exception_sleep)
                     exception_sleep *= 2
@@ -573,13 +682,18 @@ def copier(
                     artist=src_track.artist,
                 )
 
+        reporter.track(processed, _counters())
         if track_sleep:
             time.sleep(track_sleep)
 
-    print()
-    print(
-        f"Added {added_count} tracks, encountered {duplicate_count} duplicates, "
-        f"{error_count} errors, skipped {skipped_count} already-copied"
+    logger.info("")
+    logger.info(
+        "Added %s tracks, encountered %s duplicates, %s errors, "
+        "skipped %s already-copied",
+        added_count,
+        duplicate_count,
+        error_count,
+        skipped_count,
     )
     return {
         "added": added_count,
@@ -600,12 +714,15 @@ def copy_playlist(
     privacy_status: str = "PRIVATE",
     *,
     progress: Optional[ProgressStore] = None,
+    reporter: Optional[object] = None,
 ):
     """
     Copy a Spotify playlist to a YTMusic playlist
     @@@
     """
-    print("Using search algo n°: ", yt_search_algo)
+    if reporter is None:
+        reporter = _NullReporter()
+    logger.info("Using search algo n°:  %s", yt_search_algo)
     yt = get_ytmusic()
     pl_name: str = ""
 
@@ -613,11 +730,11 @@ def copy_playlist(
         pl_name = ytmusic_playlist_id[1:]
 
         ytmusic_playlist_id = get_playlist_id_by_name(yt, pl_name)
-        print(f"Looking up playlist '{pl_name}': id={ytmusic_playlist_id}")
+        logger.info("Looking up playlist '%s': id=%s", pl_name, ytmusic_playlist_id)
 
     if ytmusic_playlist_id is None:
         if pl_name == "":
-            print("No playlist name or ID provided, creating playlist...")
+            logger.info("No playlist name or ID provided, creating playlist...")
             spotify_pls: dict = load_playlists_json()
             for pl in spotify_pls["playlists"]:
                 if len(pl.keys()) > 3 and pl["id"] == spotify_playlist_id:
@@ -625,7 +742,10 @@ def copy_playlist(
 
         if dry_run:
             # A dry run must not modify anything on YouTube Music.
-            print(f"DRY RUN: would create playlist '{pl_name}' (skipping creation)")
+            logger.info(
+                "DRY RUN: would create playlist '%s' (skipping creation)", pl_name
+            )
+            reporter.note(f"DRY RUN: would create playlist '{pl_name}' (not created)")
         else:
             ytmusic_playlist_id = _ytmusic_create_playlist(
                 yt,
@@ -638,7 +758,9 @@ def copy_playlist(
             if isinstance(ytmusic_playlist_id, dict):
                 print(f"ERROR: Failed to create playlist: {ytmusic_playlist_id}")
                 sys.exit(1)
-            print(f"NOTE: Created playlist '{pl_name}' with ID: {ytmusic_playlist_id}")
+            logger.info(
+                "NOTE: Created playlist '%s' with ID: %s", pl_name, ytmusic_playlist_id
+            )
             if progress is not None:
                 progress.record_playlist_status(
                     status=STATUS_CREATED,
@@ -655,6 +777,12 @@ def copy_playlist(
             name=pl_name,
         )
 
+    track_total = _count_playlist_tracks(
+        spotify_playlist_id, encoding=spotify_playlists_encoding
+    )
+    reporter.playlist_start(
+        1, 1, pl_name or ytmusic_playlist_id or "playlist", track_total
+    )
     try:
         stats = copier(
             iter_spotify_playlist(
@@ -669,11 +797,15 @@ def copy_playlist(
             yt=yt,
             progress=progress,
             spotify_playlist_id=spotify_playlist_id,
+            reporter=reporter,
+            track_total=track_total,
         )
     except PlaylistNotFoundError as e:
+        reporter.note("")  # finish the in-place line before the fatal message
         print(f"ERROR: {e}")
         print("       Make sure the YTMusic playlist ID is correct.")
         sys.exit(1)
+    reporter.playlist_finish(stats)
 
     if progress is not None and not dry_run:
         final_status = (
@@ -740,6 +872,7 @@ def copy_all_playlists(
     progress: Optional[ProgressStore] = None,
     skip_completed: bool = True,
     owners: Optional[List[str]] = None,
+    reporter: Optional[object] = None,
 ):
     """
     Copy all Spotify playlists (except Liked Songs) to YTMusic playlists.
@@ -748,32 +881,42 @@ def copy_all_playlists(
     ids or display names are copied (case-insensitive).  This lets you migrate
     only the playlists you created and skip ones made by Spotify or other users.
     """
+    if reporter is None:
+        reporter = _NullReporter()
     spotify_pls = load_playlists_json()
     yt = get_ytmusic()
 
     if owners:
-        print(f"Owner filter active: only copying playlists owned by {owners}")
+        logger.info("Owner filter active: only copying playlists owned by %s", owners)
+        reporter.note(f"Owner filter active: only copying playlists owned by {owners}")
 
+    # Pre-filter so the "x/total" count reflects what will actually be
+    # processed (excluding Liked Songs and anything outside the owner filter).
+    to_process = []
     for src_pl in spotify_pls["playlists"]:
         if str(src_pl.get("name")) == "Liked Songs":
             continue
-
         if not _owner_matches(src_pl, owners):
             oid, oname = playlist_owner(src_pl)
-            print(
-                f"Skipping '{src_pl.get('name')}' (owner: {oname or oid or 'unknown'}) "
-                f"- not in owner filter"
+            logger.info(
+                "Skipping '%s' (owner: %s) - not in owner filter",
+                src_pl.get("name"),
+                oname or oid or "unknown",
             )
             continue
+        to_process.append(src_pl)
+    total = len(to_process)
 
+    for index, src_pl in enumerate(to_process, start=1):
         pl_name = src_pl["name"]
         if pl_name == "":
             pl_name = f"Unnamed Spotify Playlist {src_pl['id']}"
 
         src_pl_id = src_pl["id"]
+        track_total = len(src_pl.get("tracks", []))
 
         dst_pl_id = get_playlist_id_by_name(yt, pl_name)
-        print(f"Looking up playlist '{pl_name}': id={dst_pl_id}")
+        logger.info("Looking up playlist '%s': id=%s", pl_name, dst_pl_id)
 
         # Resume: don't reprocess playlists already finished in a prior run, but
         # only if the YouTube Music playlist is still the one that was filled.
@@ -785,15 +928,21 @@ def copy_all_playlists(
             and progress.playlist_status(src_pl_id) == STATUS_COMPLETED
             and progress.playlist_destination(src_pl_id) == dst_pl_id
         ):
-            print(f"Skipping already-completed playlist '{pl_name}'")
+            logger.info("Skipping already-completed playlist '%s'", pl_name)
+            reporter.note(
+                f"[{index:>2}/{total:<2}] {pl_name}  - already completed, skipping"
+            )
             continue
+
+        reporter.playlist_start(index, total, pl_name, track_total)
 
         if dst_pl_id is None:
             if dry_run:
                 # A dry run must not modify anything on YouTube Music.
-                print(
-                    f"DRY RUN: would create playlist '{pl_name}' (skipping creation)"
+                logger.info(
+                    "DRY RUN: would create playlist '%s' (skipping creation)", pl_name
                 )
+                reporter.note(f"DRY RUN: would create playlist '{pl_name}' (not created)")
             else:
                 dst_pl_id = _ytmusic_create_playlist(
                     yt,
@@ -806,7 +955,7 @@ def copy_all_playlists(
                 if isinstance(dst_pl_id, dict):
                     print(f"ERROR: Failed to create playlist: {dst_pl_id}")
                     sys.exit(1)
-                print(f"NOTE: Created playlist '{pl_name}' with ID: {dst_pl_id}")
+                logger.info("NOTE: Created playlist '%s' with ID: %s", pl_name, dst_pl_id)
                 if progress is not None:
                     progress.record_playlist_status(
                         status=STATUS_CREATED,
@@ -837,13 +986,18 @@ def copy_all_playlists(
                 yt=yt,
                 progress=progress,
                 spotify_playlist_id=src_pl_id,
+                reporter=reporter,
+                track_total=track_total,
             )
         except PlaylistNotFoundError as e:
             # One unreachable playlist must not abort the whole migration.
-            print(f"ERROR: {e}")
-            print(
-                f"Skipping playlist '{pl_name}' for now; it will be retried on the "
-                f"next run.\n"
+            logger.error("%s", e)
+            logger.info(
+                "Skipping playlist '%s' for now; it will be retried on the next run.\n",
+                pl_name,
+            )
+            reporter.note(
+                f"[{index:>2}/{total:<2}] {pl_name}  - ERROR, skipped (will retry next run)"
             )
             if progress is not None and not dry_run:
                 progress.record_playlist_status(
@@ -864,6 +1018,7 @@ def copy_all_playlists(
                 ytmusic_playlist_id=dst_pl_id,
                 name=pl_name,
             )
-        print("\nPlaylist done!\n")
+        logger.info("\nPlaylist done!\n")
+        reporter.playlist_finish(stats)
 
     print("All done!")

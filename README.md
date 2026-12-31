@@ -273,6 +273,32 @@ playlist, so a playlist that you delete on YouTube Music is filled again on the 
 This applies to the command line copy commands only. The GUI, `s2yt_load_liked` and
 `s2yt_load_liked_albums` do not use the progress file.
 
+#### What you see while copying
+
+`s2yt_copy_playlist` and `s2yt_copy_all_playlists` show one line per playlist, updated as
+they work:
+
+    [ 3/33] Road Trip Mix                    12/40  add 11  skip 1  dup 0  err 0
+
+`[3/33]` is the playlist being copied out of the playlists that will be copied, and
+`12/40` is the tracks done out of that playlist's tracks. `add` counts tracks added,
+`skip` tracks already copied in an earlier run, `dup` duplicates, and `err` songs that
+could not be found or added. A check mark appears when the playlist is finished. If the
+output is not a terminal (for example redirected to a file), one line per playlist is
+written instead.
+
+The details of every song (what was found on YTMusic, what was skipped, what failed) are
+written to `s2yt.log`.
+
+- `--log-file PATH` writes the log somewhere else.
+- `--verbose` also prints the details to the terminal, and turns off the one-line display.
+
+To list the songs that could not be found:
+
+`grep -B1 "Unable to look up" s2yt.log`
+
+The GUI, `s2yt_load_liked` and `s2yt_load_liked_albums` keep printing every song as before.
+
 ### Searching for YTMusic Tracks
 
 This is mostly for debugging, but there is a command to search for tracks in YTMusic:
@@ -331,6 +357,10 @@ No, this runs on Linux/Windows/MacOS.
 
 - My copy is failing with repeated "ERROR: (Retrying) Server returned HTTP 400: Bad
   Request".
+
+  `s2yt_copy_playlist` and `s2yt_copy_all_playlists` write these messages to `s2yt.log`
+  rather than the screen (a progress line that stops moving is the sign), or show them if
+  you add `--verbose`.
 
   Try running with "--track-sleep=3" argument to do a 3 second sleep between tracks. This
   will take much longer, but may succeed where faster rates have failed.

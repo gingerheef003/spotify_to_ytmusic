@@ -123,6 +123,12 @@ class TestCopyAllPlaylistsOwnerFilter(unittest.TestCase):
 
 
 class TestOwnerCli(unittest.TestCase):
+    def setUp(self):
+        # The CLI configures global logging (and writes s2yt.log); keep tests clean.
+        patcher = patch("spotify2ytmusic.cli._setup_logging")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch("spotify2ytmusic.cli.backend.copy_all_playlists")
     def test_owner_flag_is_repeatable(self, mock_copy):
         argv = ["copy_all_playlists", "--owner", "me123", "--owner", "Friend"]

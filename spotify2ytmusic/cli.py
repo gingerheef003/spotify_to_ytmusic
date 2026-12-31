@@ -1,11 +1,32 @@
 #!/usr/bin/env python3
 
 import sys
+import logging
 from argparse import ArgumentParser
 import pprint
 
 from . import backend
 from . import progress as progress_mod
+from .reporter import TerminalReporter
+
+
+def _setup_logging(log_file: str, verbose: bool) -> None:
+    """Send detailed per-track activity to a log file.
+
+    With ``verbose`` it is also printed to the terminal, exactly as before the
+    compact display existed.
+    """
+    logger = backend.logger
+    logger.handlers.clear()
+
+    fh = logging.FileHandler(log_file, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(fh)
+
+    if verbose:
+        sh = backend._StdoutHandler()
+        sh.setFormatter(backend._ConsoleFormatter())
+        logger.addHandler(sh)
 
 
 def list_liked_albums():
@@ -286,10 +307,23 @@ def copy_playlist():
             action="store_true",
             help="Disable progress tracking/resume (restores the old stateless behaviour).",
         )
+        parser.add_argument(
+            "--log-file",
+            default="s2yt.log",
+            help="File for detailed per-track activity (default: s2yt.log).",
+        )
+        parser.add_argument(
+            "--verbose",
+            action="store_true",
+            help="Print detailed per-track activity to the terminal as well, "
+            "instead of showing only the compact progress line.",
+        )
 
         return parser.parse_args()
 
     args = parse_arguments()
+    _setup_logging(args.log_file, args.verbose)
+    reporter = TerminalReporter(enabled=not args.verbose)
     progress = (
         None if args.no_progress else progress_mod.ProgressStore(args.progress_file)
     )
@@ -303,6 +337,7 @@ def copy_playlist():
         reverse_playlist=not args.no_reverse_playlist,
         privacy_status=args.privacy,
         progress=progress,
+        reporter=reporter,
     )
 
 
@@ -371,10 +406,23 @@ def copy_all_playlists():
             "name (repeatable). Omit to copy every playlist. Run "
             "'list_playlist_owners' to see the choices.",
         )
+        parser.add_argument(
+            "--log-file",
+            default="s2yt.log",
+            help="File for detailed per-track activity (default: s2yt.log).",
+        )
+        parser.add_argument(
+            "--verbose",
+            action="store_true",
+            help="Print detailed per-track activity to the terminal as well, "
+            "instead of showing only the compact progress line.",
+        )
 
         return parser.parse_args()
 
     args = parse_arguments()
+    _setup_logging(args.log_file, args.verbose)
+    reporter = TerminalReporter(enabled=not args.verbose)
     progress = (
         None if args.no_progress else progress_mod.ProgressStore(args.progress_file)
     )
@@ -388,6 +436,7 @@ def copy_all_playlists():
         progress=progress,
         skip_completed=not args.no_skip_completed,
         owners=args.owner,
+        reporter=reporter,
     )
 
 

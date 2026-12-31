@@ -12,6 +12,12 @@ from spotify2ytmusic import backend, cli
 class TestAlgoPassThrough(unittest.TestCase):
     """--algo must reach the backend instead of being silently ignored."""
 
+    def setUp(self):
+        # The CLI configures global logging (and writes s2yt.log); keep tests clean.
+        patcher = patch("spotify2ytmusic.cli._setup_logging")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch("spotify2ytmusic.cli.backend.copy_playlist")
     def test_copy_playlist_passes_algo(self, mock_copy):
         with patch.object(sys, "argv", ["copy_playlist", "--algo", "1", "SRC", "DST"]):
